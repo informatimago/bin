@@ -1,0 +1,787 @@
+#!/usr/bin/env python3
+"""pjbmail -- read and send mail for pjb@ogamita.com over IMAPS/SMTPS.
+
+Credentials are read from ~/.authinfo.  The password is never accepted on
+the command line, never echoed, and never written anywhere by this script.
+
+Expected ~/.authinfo lines (one is enough; port-specific wins):
+
+    machine avocette.o2switch.net login pjb@ogamita.com password SECRET port imap
+    machine avocette.o2switch.net login pjb@ogamita.com password SECRET port smtp
+
+Subcommands:
+    folders                 list IMAP folders
+    list                    list recent messages
+    unread                  list unseen messages
+    search QUERY...         IMAP search (e.g. search FROM alice)
+    read UID                show one message
+    move UID DEST           move a message to another folder
+    send                    send a message (--dry-run to preview)
+
+There is deliberately no command that deletes a message outright: `move`
+to INBOX.Trash is reversible, and emptying the trash is left to a human.
+"""
+
+import argparse
+import email
+import email.policy
+import email.utils
+import imaplib
+import mimetypes
+import os
+import re
+import smtplib
+import ssl
+import sys
+import time
+from email.message import EmailMessage
+from email.header import decode_header, make_header
+
+ACCOUNT   = os.environ.get("PJBMAIL_ACCOUNT", "pjb@ogamita.com")
+
+# mail.ogamita.com and avocette.o2switch.net are the same o2switch host, but
+# its Let's Encrypt certificate only covers *.avocette.o2switch.net.  We
+# connect under that name so TLS hostname verification stays switched on.
+IMAP_HOST = os.environ.get("PJBMAIL_IMAP_HOST", "avocette.o2switch.net")
+IMAP_PORT = int(os.environ.get("PJBMAIL_IMAP_PORT", "993"))
+SMTP_HOST = os.environ.get("PJBMAIL_SMTP_HOST", "avocette.o2switch.net")
+SMTP_PORT = int(os.environ.get("PJBMAIL_SMTP_PORT", "465"))
+AUTHINFO  = os.environ.get("PJBMAIL_AUTHINFO", os.path.expanduser("~/.authinfo"))
+SENT_BOX  = os.environ.get("PJBMAIL_SENT", "INBOX.Sent")
+DRAFT_BOX = os.environ.get("PJBMAIL_DRAFTS", "INBOX.Drafts")
+
+imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
+
+# RFC 6851 MOVE is absent from imaplib's command table on some versions,
+# which makes connection.uid("MOVE", ...) raise before it is even tried.
+imaplib.Commands.setdefault("MOVE", ("SELECTED",))
+
+
+# ---------------------------------------------------------------- credentials
+
+def _tokenize(line):
+    """Split an authinfo line, honouring "quoted values"."""
+    return [t[0] or t[1] for t in re.findall(r'"([^"]*)"|(\S+)', line)]
+
+
+# Any of these names may carry the credential in ~/.authinfo.
+MACHINES = ["avocette.o2switch.net", "autoconfig.avocette.o2switch.net",
+            "mail.ogamita.com", "ogamita.com"]
+
+
+def authinfo_lookup(login, ports):
+    """Return the password for `login`, preferring the listed ports.
+
+    Any machine name in MACHINES is accepted, earliest first; `ports` is
+    tried in order, and an entry with no port matches last.
+    """
+    if not os.path.exists(AUTHINFO):
+        die(f"{AUTHINFO} does not exist -- see `pjbmail --help` for the "
+            f"line to add.")
+    candidates = {}
+    with open(AUTHINFO, encoding="utf-8") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            tokens = _tokenize(line)
+            entry = dict(zip(tokens[::2], tokens[1::2]))
+            machine = (entry.get("machine") or "").rstrip(".").lower()
+            if machine not in MACHINES:
+                continue
+            if entry.get("login") != login:
+                continue
+            if "password" not in entry:
+                continue
+            candidates[(MACHINES.index(machine), entry.get("port", ""))] = \
+                entry["password"]
+    for rank in range(len(MACHINES)):
+        for port in list(ports) + [""]:
+            if (rank, port) in candidates:
+                return candidates[(rank, port)]
+    if candidates:   # same mailbox password, unrecognised port label
+        return candidates[min(candidates)]
+    die(f"no password for {login} in {AUTHINFO}.\n"
+        f"Add a line such as:\n"
+        f"    machine {MACHINES[0]} login {login} password SECRET "
+        f"port {ports[0]}")
+
+
+def die(message):
+    sys.stderr.write(f"pjbmail: {message}\n")
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------- mime helpers
+
+def decode(value):
+    """Decode an RFC 2047 header into a plain string."""
+    if not value:
+        return ""
+    try:
+        return str(make_header(decode_header(value))).replace("\n", " ")
+    except Exception:
+        return value.replace("\n", " ")
+
+
+def strip_html(html):
+    html = re.sub(r"(?is)<(script|style).*?</\1>", " ", html)
+    html = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>", "\n", html)
+    html = re.sub(r"(?s)<[^>]+>", " ", html)
+    html = re.sub(r"&nbsp;?", " ", html)
+    html = re.sub(r"&amp;?", "&", html)
+    html = re.sub(r"&lt;?", "<", html)
+    html = re.sub(r"&gt;?", ">", html)
+    html = re.sub(r"&quot;?", '"', html)
+    html = re.sub(r"&#39;|&apos;?", "'", html)
+    html = re.sub(r"[ \t]{2,}", " ", html)
+    return re.sub(r"\n{3,}", "\n\n", html).strip()
+
+
+def part_text(part):
+    payload = part.get_payload(decode=True)
+    if payload is None:
+        return ""
+    charset = part.get_content_charset() or "utf-8"
+    try:
+        return payload.decode(charset, errors="replace")
+    except LookupError:
+        return payload.decode("utf-8", errors="replace")
+
+
+def message_body(message):
+    """Return (text, attachments) for a parsed message."""
+    plain, html, attachments = [], [], []
+    for part in message.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        disposition = (part.get_content_disposition() or "")
+        filename = part.get_filename()
+        if disposition == "attachment" or filename:
+            payload = part.get_payload(decode=True) or b""
+            attachments.append((decode(filename) or "(unnamed)",
+                                part.get_content_type(), len(payload)))
+            continue
+        if part.get_content_type() == "text/plain":
+            plain.append(part_text(part))
+        elif part.get_content_type() == "text/html":
+            html.append(part_text(part))
+    text = "\n".join(plain).strip() or strip_html("\n".join(html))
+    return text, attachments
+
+
+# ---------------------------------------------------------------------- IMAP
+
+def imap_connect():
+    password = authinfo_lookup(ACCOUNT, ["imap", "imaps", "imap3", "imap4",
+                                         str(IMAP_PORT), "993", "143"])
+    try:
+        connection = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT,
+                                       ssl_context=ssl.create_default_context())
+        connection.login(ACCOUNT, password)
+    except imaplib.IMAP4.error as error:
+        die(f"IMAP login to {IMAP_HOST} failed: {error}")
+    except OSError as error:
+        die(f"cannot reach {IMAP_HOST}:{IMAP_PORT}: {error}")
+    finally:
+        del password
+    return connection
+
+
+def imap_select(connection, folder, readonly=True):
+    status, data = connection.select(f'"{folder}"', readonly)
+    if status != "OK":
+        die(f"cannot select folder {folder!r}: "
+            f"{data[0].decode(errors='replace') if data and data[0] else status}")
+
+
+def cmd_folders(args):
+    connection = imap_connect()
+    try:
+        status, data = connection.list()
+        if status != "OK":
+            die("LIST failed")
+        for raw in data:
+            line = raw.decode(errors="replace")
+            match = re.match(r'\((?P<flags>[^)]*)\)\s+"[^"]*"\s+(?P<name>.*)$',
+                             line)
+            if not match:
+                print(line)
+                continue
+            name = match.group("name").strip().strip('"')
+            flags = match.group("flags")
+            marker = " [noselect]" if "\\Noselect" in flags else ""
+            print(f"{name}{marker}")
+    finally:
+        connection.logout()
+
+
+IMAP_ATOM = re.compile(r"^[A-Za-z0-9!#$&+,./:;<=>?@\[\]^_`|~*-]+$")
+
+
+def imap_quote(token):
+    """Render a search term as an IMAP atom or quoted string."""
+    if IMAP_ATOM.match(token):
+        return token
+    return '"' + token.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+HEADER_FETCH = ("(FLAGS BODY.PEEK[HEADER.FIELDS "
+                "(DATE FROM TO SUBJECT MESSAGE-ID)])")
+
+
+def fetch_summaries(connection, uids):
+    """Fetch header summaries for a list of UIDs, newest first."""
+    if not uids:
+        return []
+    status, data = connection.uid("FETCH", ",".join(uids), HEADER_FETCH)
+    if status != "OK":
+        die("FETCH failed")
+    summaries = {}
+    for item in data:
+        if not isinstance(item, tuple) or len(item) < 2:
+            continue
+        meta = item[0].decode(errors="replace")
+        uid_match = re.search(r"UID\s+(\d+)", meta)
+        flag_match = re.search(r"FLAGS\s+\(([^)]*)\)", meta)
+        if not uid_match:
+            continue
+        headers = email.message_from_bytes(item[1])
+        summaries[uid_match.group(1)] = {
+            "uid": uid_match.group(1),
+            "flags": flag_match.group(1) if flag_match else "",
+            "date": decode(headers.get("Date")),
+            "from": decode(headers.get("From")),
+            "to": decode(headers.get("To")),
+            "subject": decode(headers.get("Subject")) or "(no subject)",
+        }
+    return [summaries[uid] for uid in reversed(uids) if uid in summaries]
+
+
+def print_summaries(summaries, folder):
+    if not summaries:
+        print(f"No messages in {folder}.")
+        return
+    print(f"{len(summaries)} message(s) in {folder}, newest first:\n")
+    for item in summaries:
+        unseen = "*" if "\\Seen" not in item["flags"] else " "
+        when = item["date"]
+        try:
+            parsed = email.utils.parsedate_to_datetime(item["date"])
+            when = parsed.strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            pass
+        print(f"{unseen} uid {item['uid']:>7}  {when:<16}  "
+              f"{item['from'][:38]:<38}  {item['subject'][:60]}")
+    print("\n(* = unread; `pjbmail read UID` to open one)")
+
+
+def cmd_list(args):
+    connection = imap_connect()
+    try:
+        imap_select(connection, args.folder)
+        status, data = connection.uid("SEARCH", None, "ALL")
+        if status != "OK":
+            die("SEARCH failed")
+        uids = data[0].split()
+        uids = [uid.decode() for uid in uids][-args.number:]
+        print_summaries(fetch_summaries(connection, uids), args.folder)
+    finally:
+        connection.logout()
+
+
+def cmd_unread(args):
+    connection = imap_connect()
+    try:
+        imap_select(connection, args.folder)
+        status, data = connection.uid("SEARCH", None, "UNSEEN")
+        if status != "OK":
+            die("SEARCH failed")
+        uids = [uid.decode() for uid in data[0].split()][-args.number:]
+        print_summaries(fetch_summaries(connection, uids), args.folder)
+    finally:
+        connection.logout()
+
+
+def cmd_search(args):
+    connection = imap_connect()
+    try:
+        imap_select(connection, args.folder)
+        criteria = args.query or ["ALL"]
+        quoted = [imap_quote(term) for term in criteria]
+        if all(term.isascii() for term in criteria):
+            prefix = [None]
+        else:   # non-ASCII needs an explicit charset, and must go as bytes
+            prefix = ["CHARSET", "UTF-8"]
+            quoted = [term.encode("utf-8") for term in quoted]
+        try:
+            status, data = connection.uid("SEARCH", *prefix, *quoted)
+        except imaplib.IMAP4.error as error:
+            die(f"SEARCH {' '.join(criteria)} rejected: {error}")
+        if status != "OK":
+            die(f"SEARCH {' '.join(criteria)} failed -- check IMAP syntax")
+        uids = [uid.decode() for uid in data[0].split()][-args.number:]
+        print_summaries(fetch_summaries(connection, uids), args.folder)
+    finally:
+        connection.logout()
+
+
+def cmd_read(args):
+    connection = imap_connect()
+    try:
+        imap_select(connection, args.folder, readonly=not args.mark_seen)
+        item = "BODY[]" if args.mark_seen else "BODY.PEEK[]"
+        status, data = connection.uid("FETCH", args.uid, f"({item})")
+        if status != "OK" or not data or not isinstance(data[0], tuple):
+            die(f"no message with uid {args.uid} in {args.folder}")
+        message = email.message_from_bytes(data[0][1],
+                                           policy=email.policy.default)
+        for field in ("Date", "From", "To", "Cc", "Subject", "Reply-To",
+                  "Message-ID", "In-Reply-To"):
+            value = message.get(field)
+            if value:
+                print(f"{field}: {decode(str(value))}")
+        text, attachments = message_body(message)
+        if attachments:
+            print("Attachments:")
+            for name, ctype, size in attachments:
+                print(f"  - {name} ({ctype}, {size} bytes)")
+        print("-" * 72)
+        print(text if text else "(empty body)")
+    finally:
+        connection.logout()
+
+
+def cmd_save(args):
+    """Write a message's attachments to a directory.  Leaves it unread.
+
+    Attachment filenames come from the sender and are not trusted: only
+    the basename is used, path separators are stripped, and an existing
+    file is never overwritten.
+    """
+    connection = imap_connect()
+    try:
+        imap_select(connection, args.folder, readonly=True)
+        status, data = connection.uid("FETCH", args.uid, "(BODY.PEEK[])")
+        if status != "OK" or not data or not isinstance(data[0], tuple):
+            die(f"no message with uid {args.uid} in {args.folder}")
+        message = email.message_from_bytes(data[0][1],
+                                           policy=email.policy.default)
+        outdir = os.path.abspath(os.path.expanduser(args.directory))
+        os.makedirs(outdir, exist_ok=True)
+        saved = 0
+        for part in message.walk():
+            if part.get_content_maintype() == "multipart":
+                continue
+            raw = part.get_filename()
+            if not raw:
+                continue
+            name = os.path.basename(decode(raw).replace("\\", "/"))
+            name = name.replace("\0", "").strip()
+            if not name or name in (".", ".."):
+                name = f"attachment-{saved + 1}"
+            payload = part.get_payload(decode=True)
+            if payload is None:
+                continue
+            target = os.path.join(outdir, name)
+            root, ext = os.path.splitext(name)
+            serial = 1
+            while os.path.exists(target):
+                target = os.path.join(outdir, f"{root}.{serial}{ext}")
+                serial += 1
+            with open(target, "wb") as stream:
+                stream.write(payload)
+            print(f"{len(payload):>10} bytes  {part.get_content_type():<42} {target}")
+            saved += 1
+        if saved == 0:
+            print("no attachments on this message")
+    finally:
+        connection.logout()
+
+
+def cmd_move(args):
+    """Move one message to another folder.  Never deletes outright."""
+    connection = imap_connect()
+    try:
+        imap_select(connection, args.folder, readonly=False)
+        summaries = fetch_summaries(connection, [args.uid])
+        if not summaries:
+            die(f"no message with uid {args.uid} in {args.folder}")
+        item = summaries[0]
+        print(f"uid {item['uid']}  {item['from']}")
+        print(f"  {item['subject']}")
+        print(f"  {args.folder} -> {args.dest}")
+
+        dest = f'"{args.dest}"'
+        try:
+            status, data = connection.uid("MOVE", args.uid, dest)
+        except imaplib.IMAP4.error:
+            status = "NO"
+        if status != "OK":
+            # No server-side MOVE: copy, flag, and expunge just this UID.
+            status, data = connection.uid("COPY", args.uid, dest)
+            if status != "OK":
+                detail = data[0].decode(errors="replace") if data and data[0] else status
+                die(f"copy to {args.dest} failed, nothing was changed: {detail}")
+            connection.uid("STORE", args.uid, "+FLAGS", r"(\Deleted)")
+            if "UIDPLUS" in (connection.capabilities or ()):
+                connection.uid("EXPUNGE", args.uid)
+            else:
+                connection.expunge()
+        print(f"\nMoved. The message is now in {args.dest}; "
+              f"nothing was permanently deleted.")
+    finally:
+        connection.logout()
+
+
+# ---------------------------------------------------------------------- SMTP
+
+def build_message(args, body):
+    message = EmailMessage()
+    message["From"] = args.sender or ACCOUNT
+    message["To"] = ", ".join(args.to)
+    if args.cc:
+        message["Cc"] = ", ".join(args.cc)
+    if args.reply_to:
+        message["Reply-To"] = args.reply_to
+    if args.in_reply_to:
+        message["In-Reply-To"] = args.in_reply_to
+        message["References"] = args.in_reply_to
+    message["Subject"] = args.subject
+    message["Date"] = email.utils.formatdate(localtime=True)
+    message["Message-ID"] = email.utils.make_msgid(domain="ogamita.com")
+    message.set_content(body)
+    for path in args.attach or []:
+        if not os.path.isfile(path):
+            die(f"attachment not found: {path}")
+        ctype, _ = mimetypes.guess_type(path)
+        maintype, _, subtype = (ctype or "application/octet-stream").partition("/")
+        with open(path, "rb") as stream:
+            message.add_attachment(stream.read(), maintype=maintype,
+                                   subtype=subtype,
+                                   filename=os.path.basename(path))
+    return message
+
+
+def load_draft_file(path):
+    """Read a draft file: `Header: value` lines, a blank line, the body.
+
+    This is the convention the drafts directory already uses, so a
+    reviewed file can be filed without retyping its headers into
+    arguments.  Recognised headers are To, Cc, Subject, Reply-To,
+    In-Reply-To and Attach; To, Cc and Attach may repeat.  Attachment
+    paths are resolved relative to the draft file, which is what makes
+    the relative paths in those files work from any directory.
+    """
+    with open(path, encoding="utf-8") as stream:
+        text = stream.read()
+    head, _, body = text.partition("\n\n")
+    if not body:
+        die(f"{path}: no blank line separating the headers from the body")
+    fields = {"to": [], "cc": [], "attach": [], "subject": None,
+              "reply_to": None, "in_reply_to": None}
+    base = os.path.dirname(os.path.abspath(path))
+    for line in head.splitlines():
+        if not line.strip():
+            continue
+        name, sep, value = line.partition(":")
+        if not sep:
+            die(f"{path}: cannot read header line {line!r}")
+        key = name.strip().lower().replace("-", "_")
+        value = value.strip()
+        if key in ("to", "cc"):
+            fields[key].extend(a.strip() for a in value.split(",") if a.strip())
+        elif key == "attach":
+            fields["attach"].append(
+                value if os.path.isabs(value) else os.path.join(base, value))
+        elif key in ("subject", "reply_to", "in_reply_to"):
+            fields[key] = value
+        else:
+            die(f"{path}: unknown header {name.strip()!r}")
+    if not fields["to"]:
+        die(f"{path}: no To: header")
+    if not fields["subject"]:
+        die(f"{path}: no Subject: header")
+    return fields, body.lstrip("\n")
+
+
+def read_body(args):
+    """The body, from --body, --body-file, or a pipe."""
+    if args.body is not None:
+        return args.body
+    if args.body_file:
+        if args.body_file == "-":
+            return sys.stdin.read()
+        with open(args.body_file, encoding="utf-8") as stream:
+            return stream.read()
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    die("no body: pass --body TEXT, --body-file FILE, or pipe it in")
+    return ""  # unreachable: die exits
+
+
+def apply_draft_file(args):
+    """Fill `args` from a --from-draft FILE and return the draft's body.
+
+    The draft file is authoritative for the headers it CARRIES: that is
+    the point of reviewing an outgoing message as a file instead of
+    retyping its headers as arguments.  It is not authoritative for the
+    headers it leaves out.
+
+    This used to assign every field unconditionally, so a flag the
+    caller ALSO passed was discarded without a word.  On 2026-11-27 that
+    cost an attachment: `send --from-draft FILE --attach REVIEW.pdf`
+    built a plain text/plain message, because the draft carried no
+    `Attach:` header and `fields["attach"] or None` overwrote the
+    command line with None.  The letter referred to a review that would
+    not have been there.  A dry run caught it; nothing else would have.
+
+    So: attachments COMBINE (the draft's first, then the command
+    line's, duplicates dropped), a scalar header the draft omits keeps
+    the value the caller passed, and where both name something
+    different the draft still wins but says so.
+    """
+    fields, body = load_draft_file(args.from_draft)
+
+    # To: and Subject: are required in a draft (load_draft_file dies
+    # without them), so the draft necessarily wins; Cc: is the draft's
+    # when it has one, because a silently ADDED recipient is worse than
+    # an ignored flag.
+    conflicts = []
+    for flag, key in (("--to", "to"), ("--cc", "cc"), ("--subject", "subject"),
+                      ("--reply-to", "reply_to"),
+                      ("--in-reply-to", "in_reply_to")):
+        passed, in_draft = getattr(args, key, None), fields[key]
+        if passed and in_draft and passed != in_draft:
+            conflicts.append(flag)
+
+    args.to = fields["to"]
+    args.cc = fields["cc"] or args.cc or None
+    args.subject = fields["subject"]
+    args.reply_to = fields["reply_to"] or args.reply_to
+    args.in_reply_to = fields["in_reply_to"] or args.in_reply_to
+
+    # Additive, not replaced: a draft naming no attachment must not
+    # cancel one given on the command line.
+    attachments = list(fields["attach"])
+    for path in args.attach or []:
+        if path not in attachments:
+            attachments.append(path)
+    args.attach = attachments or None
+
+    if conflicts:
+        print("note: %s: the draft file's headers win over %s"
+              % (args.from_draft, ", ".join(conflicts)), file=sys.stderr)
+    return body
+
+
+def cmd_draft(args):
+    """File a message in the Drafts folder without sending it.
+
+    Same arguments as `send`, and the same message is built — headers,
+    threading and attachments included — so what is reviewed in the
+    mail client is what would go out.  Nothing touches SMTP: the
+    message is APPENDed with the \\Draft flag, and sending it is the
+    reader's decision, taken in their own client.
+    """
+    if args.from_draft:
+        body = apply_draft_file(args)
+    else:
+        body = read_body(args)
+    message = build_message(args, body)
+    if not args.to:
+        die("no recipients")
+
+    connection = imap_connect()
+    try:
+        status, _ = connection.append(
+            imap_quote(DRAFT_BOX), r"(\Draft)",
+            imaplib.Time2Internaldate(time.time()), message.as_bytes())
+        if status != "OK":
+            die(f"could not file the draft in {DRAFT_BOX}")
+    finally:
+        connection.logout()
+
+    attached = len(args.attach or [])
+    print(f"Draft filed in {DRAFT_BOX}: {args.subject}")
+    print(f"  to {', '.join(args.to)}"
+          + (f" (cc {', '.join(args.cc)})" if args.cc else ""))
+    if attached:
+        print(f"  {attached} attachment(s)")
+    if args.in_reply_to:
+        print(f"  in reply to {args.in_reply_to}")
+
+
+def cmd_send(args):
+    # Same draft-file form as `draft`, so an outgoing message can be
+    # reviewed as a file and then sent without its headers being
+    # retyped into arguments -- which is where a wrong To: or a lost
+    # In-Reply-To creeps in.
+    if getattr(args, "from_draft", None):
+        body = apply_draft_file(args)
+    else:
+        body = read_body(args)
+    message = build_message(args, body)
+    recipients = list(args.to) + list(args.cc or []) + list(args.bcc or [])
+    if not recipients:
+        die("no recipients")
+
+    print("--- message -------------------------------------------------")
+    print(message)
+    print("--- end -----------------------------------------------------")
+    print(f"envelope recipients: {', '.join(recipients)}")
+
+    if args.dry_run:
+        print("\nDRY RUN -- nothing was sent.")
+        return
+
+    password = authinfo_lookup(ACCOUNT, ["smtp", "smtps", "submission",
+                                         str(SMTP_PORT), "465", "587"])
+    try:
+        context = ssl.create_default_context()
+        if SMTP_PORT == 587:
+            server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30)
+            server.ehlo()
+            server.starttls(context=context)
+            server.ehlo()
+        else:
+            server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30,
+                                      context=context)
+        with server:
+            server.login(ACCOUNT, password)
+            server.send_message(message, from_addr=args.sender or ACCOUNT,
+                                to_addrs=recipients)
+    except smtplib.SMTPAuthenticationError as error:
+        die(f"SMTP authentication failed: {error}")
+    except (smtplib.SMTPException, OSError) as error:
+        die(f"sending via {SMTP_HOST}:{SMTP_PORT} failed: {error}")
+    finally:
+        del password
+
+    print(f"\nSent to {', '.join(recipients)}.")
+    print(f"Message-ID: {message['Message-ID']}")
+
+    if not args.no_save:
+        try:
+            connection = imap_connect()
+            try:
+                connection.append(f'"{SENT_BOX}"', r"(\Seen)",
+                                  imaplib.Time2Internaldate(time.time()),
+                                  message.as_bytes())
+                print(f"Copy filed in {SENT_BOX}.")
+            finally:
+                connection.logout()
+        except SystemExit:
+            print(f"Warning: could not file a copy in {SENT_BOX}.",
+                  file=sys.stderr)
+
+
+# ------------------------------------------------------------------ interface
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="pjbmail",
+        description=f"Read and send mail for {ACCOUNT} "
+                    f"(IMAPS {IMAP_HOST}:{IMAP_PORT}, "
+                    f"SMTPS {SMTP_HOST}:{SMTP_PORT}). "
+                    f"Credentials come from {AUTHINFO}.",
+        epilog="Add to ~/.authinfo (mode 600):\n"
+               f"  machine {MACHINES[0]} login {ACCOUNT} password SECRET port imap\n"
+               f"  machine {MACHINES[0]} login {ACCOUNT} password SECRET port smtp",
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    def with_folder(subparser, number=20):
+        subparser.add_argument("-f", "--folder", default="INBOX",
+                               help="IMAP folder (default: INBOX)")
+        subparser.add_argument("-n", "--number", type=int, default=number,
+                               help=f"how many to show (default: {number})")
+
+    subparsers.add_parser("folders", help="list IMAP folders").set_defaults(
+        func=cmd_folders)
+
+    lister = subparsers.add_parser("list", help="list recent messages")
+    with_folder(lister)
+    lister.set_defaults(func=cmd_list)
+
+    unread = subparsers.add_parser("unread", help="list unseen messages")
+    with_folder(unread, number=50)
+    unread.set_defaults(func=cmd_unread)
+
+    searcher = subparsers.add_parser(
+        "search", help="IMAP search, e.g. search FROM alice UNSEEN")
+    searcher.add_argument("query", nargs="*", help="IMAP search criteria")
+    with_folder(searcher)
+    searcher.set_defaults(func=cmd_search)
+
+    reader = subparsers.add_parser("read", help="show one message")
+    reader.add_argument("uid", help="message UID as shown by `list`")
+    reader.add_argument("-f", "--folder", default="INBOX")
+    reader.add_argument("--mark-seen", action="store_true",
+                        help="mark the message as read (default: leave unread)")
+    reader.set_defaults(func=cmd_read)
+
+    saver = subparsers.add_parser(
+        "save", help="write a message's attachments to a directory")
+    saver.add_argument("uid", help="message UID as shown by `list`")
+    saver.add_argument("directory",
+                       help="destination directory (created if needed)")
+    saver.add_argument("-f", "--folder", default="INBOX")
+    saver.set_defaults(func=cmd_save)
+
+    mover = subparsers.add_parser(
+        "move", help="move a message to another folder (reversible)")
+    mover.add_argument("uid", help="message UID as shown by `list`")
+    mover.add_argument("dest", help="destination folder, e.g. INBOX.Trash")
+    mover.add_argument("-f", "--folder", default="INBOX",
+                       help="source folder (default: INBOX)")
+    mover.set_defaults(func=cmd_move)
+
+    drafter = subparsers.add_parser(
+        "draft", help="file a message in Drafts without sending it")
+    drafter.add_argument("--from-draft", metavar="FILE",
+                         help="read headers and body from a draft file "
+                              "(To/Cc/Subject/Reply-To/In-Reply-To/Attach, "
+                              "a blank line, then the body)")
+    drafter.add_argument("--to", action="append",
+                         help="recipient (repeatable); from the draft file if omitted")
+    drafter.add_argument("--cc", action="append")
+    drafter.add_argument("--subject")
+    drafter.add_argument("--body", help="body text")
+    drafter.add_argument("--body-file", help="read body from FILE, or - for stdin")
+    drafter.add_argument("--attach", action="append", help="file to attach")
+    drafter.add_argument("--reply-to")
+    drafter.add_argument("--in-reply-to", metavar="MESSAGE_ID")
+    drafter.add_argument("--sender", help=f"From: address (default: {ACCOUNT})")
+    drafter.set_defaults(func=cmd_draft, bcc=None)
+
+    sender = subparsers.add_parser("send", help="send a message")
+    sender.add_argument("--from-draft", metavar="FILE",
+                        help="read headers and body from a draft file, as "
+                             "`draft --from-draft` does")
+    sender.add_argument("--to", action="append",
+                        help="recipient (repeatable); from the draft file if omitted")
+    sender.add_argument("--cc", action="append")
+    sender.add_argument("--bcc", action="append")
+    sender.add_argument("--subject")
+    sender.add_argument("--body", help="body text")
+    sender.add_argument("--body-file", help="read body from FILE, or - for stdin")
+    sender.add_argument("--attach", action="append", help="file to attach")
+    sender.add_argument("--reply-to")
+    sender.add_argument("--in-reply-to", metavar="MESSAGE_ID")
+    sender.add_argument("--sender", help=f"From: address (default: {ACCOUNT})")
+    sender.add_argument("--no-save", action="store_true",
+                        help=f"do not file a copy in {SENT_BOX}")
+    sender.add_argument("--dry-run", action="store_true",
+                        help="print the message and exit without sending")
+    sender.set_defaults(func=cmd_send)
+
+    args = parser.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
