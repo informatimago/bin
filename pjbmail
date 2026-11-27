@@ -1,13 +1,32 @@
 #!/usr/bin/env python3
-"""pjbmail -- read and send mail for pjb@ogamita.com over IMAPS/SMTPS.
+"""pjbmail -- read and send one mailbox's mail over IMAPS/SMTPS.
+
+WHICH mailbox is not written in this file.  It comes from the environment,
+or from ~/.pjbmailrc for a standing default:
+
+    PJBMAIL_ACCOUNT        the mailbox, e.g. someone@example.com  (required)
+    PJBMAIL_IMAP_HOST      IMAPS server                           (required)
+    PJBMAIL_SMTP_HOST      SMTPS server        (default: the IMAP host)
+    PJBMAIL_IMAP_PORT      default 993
+    PJBMAIL_SMTP_PORT      default 465
+    PJBMAIL_MACHINES       authinfo `machine` names to accept, comma- or
+                           space-separated (default: the two hosts and the
+                           account's domain)
+    PJBMAIL_MSGID_DOMAIN   Message-ID domain (default: account's domain)
+    PJBMAIL_AUTHINFO       default ~/.authinfo
+    PJBMAIL_SENT           default INBOX.Sent
+    PJBMAIL_DRAFTS         default INBOX.Drafts
+
+~/.pjbmailrc holds the same names as NAME=value lines and the environment
+overrides it.  No password goes in either place.
 
 Credentials are read from ~/.authinfo.  The password is never accepted on
 the command line, never echoed, and never written anywhere by this script.
 
 Expected ~/.authinfo lines (one is enough; port-specific wins):
 
-    machine avocette.o2switch.net login pjb@ogamita.com password SECRET port imap
-    machine avocette.o2switch.net login pjb@ogamita.com password SECRET port smtp
+    machine MAIL.HOST login ACCOUNT password SECRET port imap
+    machine MAIL.HOST login ACCOUNT password SECRET port smtp
 
 Subcommands:
     folders                 list IMAP folders
@@ -37,18 +56,62 @@ import time
 from email.message import EmailMessage
 from email.header import decode_header, make_header
 
-ACCOUNT   = os.environ.get("PJBMAIL_ACCOUNT", "pjb@ogamita.com")
+# ------------------------------------------------------------------ settings
+#
+# This file is in a public repository, so no mailbox, host or domain of
+# anyone's is written into it.  Everything comes from the environment,
+# falling back to ~/.pjbmailrc, which holds the same NAME=value names and
+# is where a standing personal default belongs.  Only the account and the
+# IMAP host have no default that could be right for anybody.
+#
+# Note on the host: it is the name TLS is verified against, and it is not
+# always the one the MX record points at.  A shared-hosting mailbox often
+# has to be reached under the hosting provider's own name, because that is
+# the only name its certificate covers.  Put the name that verifies in
+# PJBMAIL_IMAP_HOST, and list the others in PJBMAIL_MACHINES so an
+# ~/.authinfo line written for any of them is still found.
 
-# mail.ogamita.com and avocette.o2switch.net are the same o2switch host, but
-# its Let's Encrypt certificate only covers *.avocette.o2switch.net.  We
-# connect under that name so TLS hostname verification stays switched on.
-IMAP_HOST = os.environ.get("PJBMAIL_IMAP_HOST", "avocette.o2switch.net")
-IMAP_PORT = int(os.environ.get("PJBMAIL_IMAP_PORT", "993"))
-SMTP_HOST = os.environ.get("PJBMAIL_SMTP_HOST", "avocette.o2switch.net")
-SMTP_PORT = int(os.environ.get("PJBMAIL_SMTP_PORT", "465"))
-AUTHINFO  = os.environ.get("PJBMAIL_AUTHINFO", os.path.expanduser("~/.authinfo"))
-SENT_BOX  = os.environ.get("PJBMAIL_SENT", "INBOX.Sent")
-DRAFT_BOX = os.environ.get("PJBMAIL_DRAFTS", "INBOX.Drafts")
+RCFILE = os.environ.get("PJBMAIL_RC", os.path.expanduser("~/.pjbmailrc"))
+
+
+def _read_rcfile(path):
+    """Read NAME=value lines; a missing or unreadable file is no error."""
+    settings = {}
+    try:
+        stream = open(path, encoding="utf-8")
+    except OSError:
+        return settings
+    with stream:
+        for line in stream:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, separator, value = line.partition("=")
+            if separator:
+                settings[name.strip()] = value.strip().strip("\"'")
+    return settings
+
+
+_RCFILE_SETTINGS = _read_rcfile(RCFILE)
+
+
+def setting(name, default=None):
+    """A configuration value: the environment wins, then ~/.pjbmailrc."""
+    value = os.environ.get(name) or _RCFILE_SETTINGS.get(name)
+    return value if value else default
+
+
+ACCOUNT   = setting("PJBMAIL_ACCOUNT")
+IMAP_HOST = setting("PJBMAIL_IMAP_HOST")
+SMTP_HOST = setting("PJBMAIL_SMTP_HOST", IMAP_HOST)
+IMAP_PORT = int(setting("PJBMAIL_IMAP_PORT", "993"))
+SMTP_PORT = int(setting("PJBMAIL_SMTP_PORT", "465"))
+AUTHINFO  = setting("PJBMAIL_AUTHINFO", os.path.expanduser("~/.authinfo"))
+SENT_BOX  = setting("PJBMAIL_SENT", "INBOX.Sent")
+DRAFT_BOX = setting("PJBMAIL_DRAFTS", "INBOX.Drafts")
+
+DOMAIN = (ACCOUNT or "").partition("@")[2]
+MSGID_DOMAIN = setting("PJBMAIL_MSGID_DOMAIN", DOMAIN or "localhost")
 
 imaplib._MAXLINE = max(imaplib._MAXLINE, 10_000_000)
 
@@ -64,9 +127,25 @@ def _tokenize(line):
     return [t[0] or t[1] for t in re.findall(r'"([^"]*)"|(\S+)', line)]
 
 
-# Any of these names may carry the credential in ~/.authinfo.
-MACHINES = ["avocette.o2switch.net", "autoconfig.avocette.o2switch.net",
-            "mail.ogamita.com", "ogamita.com"]
+# Any of these names may carry the credential in ~/.authinfo, earliest
+# first.  The default covers the two hosts and the account's own domain;
+# PJBMAIL_MACHINES replaces it when the ~/.authinfo line was written for a
+# name this tool does not connect to (an autoconfig alias, say).
+def _machine_list():
+    listed = setting("PJBMAIL_MACHINES")
+    names = re.split(r"[,\s]+", listed) if listed \
+        else [IMAP_HOST, SMTP_HOST, DOMAIN]
+    seen, machines = set(), []
+    for name in names:
+        name = (name or "").rstrip(".").lower()
+        if name and name not in seen:
+            seen.add(name)
+            machines.append(name)
+    return machines
+
+
+MACHINES = _machine_list()
+EXAMPLE_MACHINE = MACHINES[0] if MACHINES else "mail.example.com"
 
 
 def authinfo_lookup(login, ports):
@@ -103,7 +182,7 @@ def authinfo_lookup(login, ports):
         return candidates[min(candidates)]
     die(f"no password for {login} in {AUTHINFO}.\n"
         f"Add a line such as:\n"
-        f"    machine {MACHINES[0]} login {login} password SECRET "
+        f"    machine {EXAMPLE_MACHINE} login {login} password SECRET "
         f"port {ports[0]}")
 
 
@@ -449,7 +528,7 @@ def build_message(args, body):
         message["References"] = args.in_reply_to
     message["Subject"] = args.subject
     message["Date"] = email.utils.formatdate(localtime=True)
-    message["Message-ID"] = email.utils.make_msgid(domain="ogamita.com")
+    message["Message-ID"] = email.utils.make_msgid(domain=MSGID_DOMAIN)
     message.set_content(body)
     for path in args.attach or []:
         if not os.path.isfile(path):
@@ -681,13 +760,15 @@ def cmd_send(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="pjbmail",
-        description=f"Read and send mail for {ACCOUNT} "
-                    f"(IMAPS {IMAP_HOST}:{IMAP_PORT}, "
-                    f"SMTPS {SMTP_HOST}:{SMTP_PORT}). "
-                    f"Credentials come from {AUTHINFO}.",
+        description=f"Read and send mail for {ACCOUNT or '(PJBMAIL_ACCOUNT unset)'} "
+                    f"(IMAPS {IMAP_HOST or '(PJBMAIL_IMAP_HOST unset)'}:{IMAP_PORT}, "
+                    f"SMTPS {SMTP_HOST or '(unset)'}:{SMTP_PORT}). "
+                    f"The mailbox comes from the environment or {RCFILE}; "
+                    f"credentials come from {AUTHINFO}. "
+                    f"See the script's own docstring for every setting.",
         epilog="Add to ~/.authinfo (mode 600):\n"
-               f"  machine {MACHINES[0]} login {ACCOUNT} password SECRET port imap\n"
-               f"  machine {MACHINES[0]} login {ACCOUNT} password SECRET port smtp",
+               f"  machine {EXAMPLE_MACHINE} login {ACCOUNT or 'ACCOUNT'} password SECRET port imap\n"
+               f"  machine {EXAMPLE_MACHINE} login {ACCOUNT or 'ACCOUNT'} password SECRET port smtp",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -752,7 +833,7 @@ def main(argv=None):
     drafter.add_argument("--attach", action="append", help="file to attach")
     drafter.add_argument("--reply-to")
     drafter.add_argument("--in-reply-to", metavar="MESSAGE_ID")
-    drafter.add_argument("--sender", help=f"From: address (default: {ACCOUNT})")
+    drafter.add_argument("--sender", help=f"From: address (default: {ACCOUNT or 'PJBMAIL_ACCOUNT'})")
     drafter.set_defaults(func=cmd_draft, bcc=None)
 
     sender = subparsers.add_parser("send", help="send a message")
@@ -769,7 +850,7 @@ def main(argv=None):
     sender.add_argument("--attach", action="append", help="file to attach")
     sender.add_argument("--reply-to")
     sender.add_argument("--in-reply-to", metavar="MESSAGE_ID")
-    sender.add_argument("--sender", help=f"From: address (default: {ACCOUNT})")
+    sender.add_argument("--sender", help=f"From: address (default: {ACCOUNT or 'PJBMAIL_ACCOUNT'})")
     sender.add_argument("--no-save", action="store_true",
                         help=f"do not file a copy in {SENT_BOX}")
     sender.add_argument("--dry-run", action="store_true",
@@ -777,6 +858,22 @@ def main(argv=None):
     sender.set_defaults(func=cmd_send)
 
     args = parser.parse_args(argv)
+
+    # Checked here rather than at import time so that --help still works
+    # on a machine where nothing is configured yet -- which is exactly the
+    # machine whose user needs to read it.
+    missing = [name for name, value in (("PJBMAIL_ACCOUNT", ACCOUNT),
+                                        ("PJBMAIL_IMAP_HOST", IMAP_HOST))
+               if not value]
+    if missing:
+        die("not configured: %s %s set.\n"
+            "Set %s in the environment, or put %s in %s as NAME=value "
+            "lines.\nSee `pjbmail --help` and the script's docstring for "
+            "every setting."
+            % (", ".join(missing), "is not" if len(missing) == 1 else "are not",
+               "it" if len(missing) == 1 else "them",
+               "it" if len(missing) == 1 else "them", RCFILE))
+
     args.func(args)
 
 
