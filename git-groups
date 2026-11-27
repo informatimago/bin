@@ -265,7 +265,7 @@ function main(){
                             trap INT
                             ;;
                         (push)
-                            printf "# pushing branch \"%s\".\n" "$(git branch |awk '/*/{print $2}')"
+                            printf "# pushing branch \"%s\".\n" "$(git branch |awk '/\*/{print $2}')"
                             trap : INT
                             run git "${op[@]}"
                             run git "${op[@]}" --tags --follow-tags -f
